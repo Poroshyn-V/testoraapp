@@ -27,7 +27,9 @@ async function checkStripeConnection() {
 async function checkGoogleSheetsConnection() {
   try {
     const startTime = Date.now();
-    await googleSheets.getAllRows(); // cached
+    // One-cell read: proves auth + API reachability without loading a whole sheet
+    await googleSheets.initialize();
+    await googleSheets.sheet.getCellsInRange('A1:A1');
     return {
       status: 'healthy',
       responseTime: `${Date.now() - startTime}ms`

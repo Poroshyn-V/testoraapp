@@ -30,6 +30,9 @@ export const ENV = {
   BOT_DISABLED: process.env.BOT_DISABLED === 'true',
   NOTIFICATIONS_DISABLED: process.env.NOTIFICATIONS_DISABLED === 'true',
   AUTO_SYNC_DISABLED: process.env.AUTO_SYNC_DISABLED === 'true',
+  // Main (W2W) Stripe account → "payments" sheet. No sales since 2026-08-18,
+  // so its 5-min polling + duplicate caches/cleanup are off unless set to 'true'.
+  MAIN_STRIPE_SYNC_ENABLED: process.env.MAIN_STRIPE_SYNC_ENABLED === 'true',
   ADMIN_API_KEY: process.env.ADMIN_API_KEY || null
 };
 

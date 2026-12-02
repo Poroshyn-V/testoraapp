@@ -515,7 +515,11 @@ async function runSync() {
     });
     
     // Call the actual sync logic directly (not via HTTP to avoid localhost issues on Railway)
-    const result = await performSyncLogic();
+    // Main Stripe account is off by default (see ENV.MAIN_STRIPE_SYNC_ENABLED);
+    // runSync still completes so lastSyncTime keeps the fallback checks quiet.
+    const result = ENV.MAIN_STRIPE_SYNC_ENABLED
+      ? await performSyncLogic()
+      : { success: true, message: 'Main Stripe sync disabled', processed: 0, newPurchases: 0, updatedPurchases: 0 };
     const duration = Date.now() - startTime;
     
     metrics.endTimer(timerId);
@@ -552,33 +556,7 @@ async function runSync() {
       }
     }
     
-    // Also sync Low Price account (async, don't wait for it)
-    // ✅ КРИТИЧЕСКИ ВАЖНО: Синхронизируем LowPrice с проверкой ВСЕХ существующих клиентов
-    performSyncLogicLowPrice().then(async (lowPriceResult) => {
-      // ✅ Проверяем оперативные алерты после успешной синхронизации LowPrice
-      if (lowPriceResult && lowPriceResult.success && (lowPriceResult.newPurchases > 0 || lowPriceResult.updatedPurchases > 0)) {
-        try {
-          const realTimeAlerts = await smartAlerts.checkAllRealTimeAlerts({ fresh: true });
-          if (realTimeAlerts) {
-            await sendTextNotifications(realTimeAlerts);
-            logger.info('⚡ Real-time alerts sent after LowPrice sync', {
-              newPurchases: lowPriceResult.newPurchases,
-              updatedPurchases: lowPriceResult.updatedPurchases
-            });
-          }
-        } catch (alertError) {
-          logger.error('❌ Real-time alerts check failed after LowPrice sync', {
-            error: alertError.message
-          });
-          // Не прерываем синхронизацию из-за ошибки алертов
-        }
-      }
-    }).catch(error => {
-      logger.error('Low Price sync failed', {
-        error: error.message,
-        stack: error.stack
-      });
-    });
+    // LowPrice is synced by its own 5-minute interval (not from here — that ran it twice per cycle)
     
     // ✅ Синхронизация Primer платежей (PayPal) - параллельно с LowPrice
     logger.info('━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━');
@@ -688,7 +666,9 @@ const primerSheetCache = {
   paymentIds: new Set(),
   lastRefresh: null,
   refreshing: false,
-  STALE_MS: 5 * 60 * 1000, // 5 minutes
+  // This process is the only writer and addEntry() runs after every insert,
+  // so a re-read is only needed to pick up manual edits.
+  STALE_MS: 30 * 60 * 1000, // 30 minutes
 
   isStale() {
     return !this.lastRefresh || (Date.now() - this.lastRefresh) > this.STALE_MS;
@@ -1331,7 +1311,9 @@ async function checkStripeConnection() {
 async function checkGoogleSheetsConnection() {
   try {
     const startTime = Date.now();
-    await googleSheets.getAllRows(); // cached
+    // One-cell read: proves auth + API reachability without loading a whole sheet
+    await googleSheets.initialize();
+    await googleSheets.sheet.getCellsInRange('A1:A1');
     return {
       status: 'healthy',
       responseTime: `${Date.now() - startTime}ms`
@@ -8675,7 +8657,7 @@ app.listen(ENV.PORT, () => {
   }
 
   // ✅ Load existing purchases on startup with delay to avoid API quota issues
-  setTimeout(async () => {
+  if (ENV.MAIN_STRIPE_SYNC_ENABLED) setTimeout(async () => {
     try {
       console.log('📋 Loading existing purchases...');
       await loadExistingPurchases();
@@ -8690,7 +8672,8 @@ app.listen(ENV.PORT, () => {
   }, 10000); // ✅ Увеличена задержка до 10 секунд для избежания конфликтов
 
   // ✅ Загрузка кэша дубликатов при старте с увеличенной задержкой
-  setTimeout(async () => {
+  // (payments sheet only — used by the main Stripe sync)
+  if (ENV.MAIN_STRIPE_SYNC_ENABLED) setTimeout(async () => {
     try {
       // ✅ Дополнительная задержка перед запросом к API
       await new Promise(resolve => setTimeout(resolve, 5000));
@@ -8763,8 +8746,8 @@ app.listen(ENV.PORT, () => {
     }
   }, 15000); // Через 15 секунд после старта
 
-  // Автоматическое обновление кэша каждые 5 минут
-  setInterval(async () => {
+  // Автоматическое обновление кэша каждые 5 минут (payments sheet, main Stripe only)
+  if (ENV.MAIN_STRIPE_SYNC_ENABLED) setInterval(async () => {
     try {
       if (duplicateChecker.isCacheStale()) {
         console.log('🔄 Refreshing duplicate checker cache...');
@@ -8775,8 +8758,8 @@ app.listen(ENV.PORT, () => {
     }
   }, 5 * 60 * 1000);
 
-  // Автоматическая проверка и исправление дубликатов каждый день в 3:00 UTC+1
-  setInterval(async () => {
+  // Автоматическая проверка и исправление дубликатов каждый день в 3:00 UTC+1 (payments sheet)
+  if (ENV.MAIN_STRIPE_SYNC_ENABLED) setInterval(async () => {
     const now = new Date();
     const utcPlus1 = new Date(now.getTime() + 60 * 60 * 1000);
     const hour = utcPlus1.getUTCHours();
@@ -9021,8 +9004,8 @@ app.listen(ENV.PORT, () => {
       }
     }, 60 * 60 * 1000);
 
-    // Автоматическая очистка дубликатов каждые 30 минут
-    const duplicateCleanupInterval = setInterval(async () => {
+    // Автоматическая очистка дубликатов каждые 30 минут (payments sheet, main Stripe only)
+    const duplicateCleanupInterval = ENV.MAIN_STRIPE_SYNC_ENABLED && setInterval(async () => {
       try {
         console.log('🧹 Running automatic duplicate cleanup...');
         // Используем прямой вызов функции вместо HTTP запроса
