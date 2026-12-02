@@ -63,6 +63,7 @@ import { purchaseCache } from './src/services/purchaseCache.js';
 import { metrics } from './src/services/metrics.js';
 import { clearSheetsCache } from './src/utils/cache.js';
 import { distributedLock } from './src/services/distributedLock.js';
+import { readColumns, loadRowAt } from './src/services/sheetSnapshot.js';
 
 const app = express();
 
@@ -534,7 +535,7 @@ async function runSync() {
     // ✅ Проверяем оперативные алерты после успешной синхронизации
     if (result.success && (result.newPurchases > 0 || result.updatedPurchases > 0)) {
       try {
-        const realTimeAlerts = await smartAlerts.checkAllRealTimeAlerts();
+        const realTimeAlerts = await smartAlerts.checkAllRealTimeAlerts({ fresh: true });
         if (realTimeAlerts) {
           await sendTextNotifications(realTimeAlerts);
           logger.info('⚡ Real-time alerts sent after sync', {
@@ -557,7 +558,7 @@ async function runSync() {
       // ✅ Проверяем оперативные алерты после успешной синхронизации LowPrice
       if (lowPriceResult && lowPriceResult.success && (lowPriceResult.newPurchases > 0 || lowPriceResult.updatedPurchases > 0)) {
         try {
-          const realTimeAlerts = await smartAlerts.checkAllRealTimeAlerts();
+          const realTimeAlerts = await smartAlerts.checkAllRealTimeAlerts({ fresh: true });
           if (realTimeAlerts) {
             await sendTextNotifications(realTimeAlerts);
             logger.info('⚡ Real-time alerts sent after LowPrice sync', {
@@ -604,7 +605,7 @@ async function runSync() {
       // ✅ Проверяем оперативные алерты после успешной синхронизации Primer
       if (primerResult && primerResult.success && (primerResult.newPurchases > 0 || primerResult.updatedPurchases > 0)) {
         try {
-          const realTimeAlerts = await smartAlerts.checkAllRealTimeAlerts();
+          const realTimeAlerts = await smartAlerts.checkAllRealTimeAlerts({ fresh: true });
           if (realTimeAlerts) {
             await sendTextNotifications(realTimeAlerts);
             logger.info('⚡ Real-time alerts sent after Primer sync', {
@@ -701,14 +702,17 @@ const primerSheetCache = {
       const PRIMER_SHEET_NAME = ENV.PRIMER_SHEET_NAME || 'Primer';
       const primerSheet = await googleSheets.getSheetByName(PRIMER_SHEET_NAME);
       await primerSheet.loadHeaderRow();
-      const rows = await primerSheet.getRows();
+      // Only the two columns we need, as raw values (getRows() would pin
+      // ~220k row objects in the worksheet's _rowCache forever).
+      const cols = await readColumns(primerSheet, ['Customer ID', 'Payment Intent IDs']);
 
       const newCustomerIds = new Set();
       const newPaymentIds = new Set();
-      for (const row of rows) {
-        const cid = row.get('Customer ID');
+      for (const cid of cols['Customer ID']) {
         if (cid && cid !== 'N/A') newCustomerIds.add(cid);
-        const pids = String(row.get('Payment Intent IDs') || '').split(',').map(v => v.trim()).filter(Boolean);
+      }
+      for (const raw of cols['Payment Intent IDs']) {
+        const pids = String(raw || '').split(',').map(v => v.trim()).filter(Boolean);
         for (const pid of pids) newPaymentIds.add(pid);
       }
 
@@ -1014,15 +1018,14 @@ async function processPrimerPaymentInBackground({ paymentId, customerId, amount,
       step = 'sheet_duplicate_check';
       if (primerSheetCache.isStale()) {
         logger.info(`🔍 Primer bg: cache is stale, doing full sheet check for ${paymentId}`);
-        const existingRows = await retrySheetOp(
-          () => primerSheet.getRows(),
-          { label: 'getRows' }
+        const cols = await retrySheetOp(
+          () => readColumns(primerSheet, ['Customer ID', 'Payment Intent IDs']),
+          { label: 'readColumns' }
         );
 
-        const paymentExists = existingRows.some(row => {
-          const idsRaw = row.get('Payment Intent IDs') || '';
-          return String(idsRaw).split(',').map(v => v.trim()).filter(Boolean).includes(paymentId);
-        });
+        const paymentExists = cols['Payment Intent IDs'].some(idsRaw =>
+          String(idsRaw || '').split(',').map(v => v.trim()).filter(Boolean).includes(paymentId)
+        );
 
         if (paymentExists) {
           primerSheetCache.addEntry(null, paymentId);
@@ -1031,7 +1034,7 @@ async function processPrimerPaymentInBackground({ paymentId, customerId, amount,
           return;
         }
 
-        const customerExists = existingRows.some(row => row.get('Customer ID') === customerId);
+        const customerExists = cols['Customer ID'].includes(customerId);
         if (customerExists) {
           primerSheetCache.addEntry(customerId, null);
           logger.info(`⏭️ Primer bg: customer ${customerId} already in sheet — skipping rebill, payment ${paymentId}`);
@@ -4501,19 +4504,23 @@ async function performSyncLogicLowPrice(exportAll = false) {
     }
     
     // Load existing Payment Intent IDs from LowPrice sheet with retry logic and token error handling
-    let existingRows;
+    // Index columns only, as raw values. getRows() here used to build 160k+
+    // row objects every 5 minutes and pin them in the worksheet's _rowCache
+    // forever. Real row objects are fetched on demand (loadRowAt) for the
+    // few customers that actually need updating.
+    let lowPriceCols;
     try {
-      existingRows = await fetchWithRetryUtil(
+      lowPriceCols = await fetchWithRetryUtil(
         async () => {
           return await handleGoogleSheetsOperation(
-            () => lowPriceSheet.getRows(),
+            () => readColumns(lowPriceSheet, ['Customer ID', 'Payment Intent IDs', 'Payment Intent ID']),
             LOW_PRICE_SHEET_NAME
           );
         },
         5, // maxRetries for timeout errors
         2000 // initial delay (2 seconds)
       );
-      logger.info(`✅ Loaded ${existingRows.length} existing rows from LowPrice sheet`);
+      logger.info(`✅ Loaded ${lowPriceCols['Customer ID'].length} existing rows (index columns) from LowPrice sheet`);
     } catch (error) {
       const errorMessage = error?.message || '';
       const statusCode = error?.response?.status || error?.status;
@@ -4548,8 +4555,11 @@ async function performSyncLogicLowPrice(exportAll = false) {
     
     const existingPaymentIds = new Set();
     
-    for (const row of existingRows) {
-      const paymentIdsField = row.get('Payment Intent IDs') || row.get('Payment Intent ID') || '';
+    const lpPaymentIdsCol = lowPriceCols['Payment Intent IDs'];
+    const lpPaymentIdCol = lowPriceCols['Payment Intent ID'];
+    const lpRowCount = Math.max(lpPaymentIdsCol.length, lpPaymentIdCol.length);
+    for (let i = 0; i < lpRowCount; i++) {
+      const paymentIdsField = lpPaymentIdsCol[i] || lpPaymentIdCol[i] || '';
       if (paymentIdsField) {
         // Payment Intent IDs can contain multiple IDs separated by comma
         const ids = paymentIdsField.split(',').map(id => id.trim()).filter(Boolean);
@@ -4631,15 +4641,15 @@ async function performSyncLogicLowPrice(exportAll = false) {
     // already-loaded existingRows. Previously the loop called
     // lowPriceSheet.getRows() for EVERY customer (69k rows × N customers
     // = millions of rows read per sync → quota exhaustion).
+    // Values are row refs { rowNumber } — load the real row with loadRowAt().
     const existingRowsByCustomerId = new Map();
-    for (const row of existingRows) {
-      const cid = row.get('Customer ID');
-      if (!cid) continue;
+    lowPriceCols['Customer ID'].forEach((cid, i) => {
+      if (!cid) return;
       if (!existingRowsByCustomerId.has(cid)) {
         existingRowsByCustomerId.set(cid, []);
       }
-      existingRowsByCustomerId.get(cid).push(row);
-    }
+      existingRowsByCustomerId.get(cid).push({ rowNumber: i + 2 });
+    });
     logger.info(`📇 Built LowPrice customer index: ${existingRowsByCustomerId.size} unique customers`);
 
     // Process each customer group
@@ -4742,8 +4752,12 @@ async function performSyncLogicLowPrice(exportAll = false) {
           
           // ✅ КРИТИЧЕСКИ ВАЖНО: Обновление существующей строки в листе LowPrice
           logger.debug(`📝 Updating row in LowPrice sheet: "${lowPriceSheet.title}"`);
+          const existingRow = await loadRowAt(lowPriceSheet, existingCustomers[0].rowNumber, customerId);
+          if (!existingRow) {
+            throw new Error(`LowPrice row ${existingCustomers[0].rowNumber} no longer belongs to customer ${customerId} (sheet changed during sync)`);
+          }
           await fetchWithRetry(() => 
-            existingCustomers[0].save({
+            existingRow.save({
               'Purchase ID': `purchase_${customerId}`,
               'Total Amount': (totalAmountAll / 100).toFixed(2),
               'Payment Count': paymentCountAll.toString(),
@@ -4894,8 +4908,12 @@ async function performSyncLogicLowPrice(exportAll = false) {
               
               try {
                 // Обновляем существующую строку НАПРЯМУЮ в lowPriceSheet
+                const existingRow = await loadRowAt(lowPriceSheet, addResult.row.rowNumber, customerId);
+                if (!existingRow) {
+                  throw new Error(`LowPrice row ${addResult.row.rowNumber} no longer belongs to customer ${customerId}`);
+                }
                 await fetchWithRetry(() => 
-                  addResult.row.save({
+                  existingRow.save({
                     'Total Amount': rowData['Total Amount'],
                     'Payment Count': rowData['Payment Count'],
                     'Payment Intent IDs': rowData['Payment Intent IDs'],
@@ -5983,7 +6001,7 @@ app.post('/api/sync-payments-low-price', async (req, res) => {
     // ✅ Проверяем оперативные алерты после успешной синхронизации LowPrice
     if (result.success && (result.newPurchases > 0 || result.updatedPurchases > 0)) {
       try {
-        const realTimeAlerts = await smartAlerts.checkAllRealTimeAlerts();
+        const realTimeAlerts = await smartAlerts.checkAllRealTimeAlerts({ fresh: true });
         if (realTimeAlerts) {
           await sendTextNotifications(realTimeAlerts);
           logger.info('⚡ Real-time alerts sent after LowPrice sync', {
@@ -6022,7 +6040,7 @@ app.post('/api/sync-primer-payments', async (req, res) => {
     // ✅ Проверяем оперативные алерты после успешной синхронизации Primer
     if (result.success && (result.newPurchases > 0 || result.updatedPurchases > 0)) {
       try {
-        const realTimeAlerts = await smartAlerts.checkAllRealTimeAlerts();
+        const realTimeAlerts = await smartAlerts.checkAllRealTimeAlerts({ fresh: true });
         if (realTimeAlerts) {
           await sendTextNotifications(realTimeAlerts);
           logger.info('⚡ Real-time alerts sent after Primer sync', {
@@ -8704,8 +8722,9 @@ app.listen(ENV.PORT, () => {
       
       try {
         await lowPriceSheet.loadHeaderRow();
-        const rows = await lowPriceSheet.getRows();
-        
+        // Only need to know whether there are < 10 rows — read 10, not 160k+
+        const rows = await lowPriceSheet.getRows({ limit: 10 });
+
         // Если в листе меньше 10 записей, запускаем массовую выгрузку
         if (rows.length < 10) {
           logger.info(`LowPrice sheet has only ${rows.length} records, starting mass export...`);
@@ -8914,7 +8933,7 @@ app.listen(ENV.PORT, () => {
             
             // ✅ Проверяем оперативные алерты после успешной синхронизации LowPrice
             try {
-              const realTimeAlerts = await smartAlerts.checkAllRealTimeAlerts();
+              const realTimeAlerts = await smartAlerts.checkAllRealTimeAlerts({ fresh: (result.newPurchases || 0) > 0 || (result.updatedPurchases || 0) > 0 });
               if (realTimeAlerts) {
                 await sendTextNotifications(realTimeAlerts);
                 console.log('⚡ Real-time alerts sent (after LowPrice sync)');

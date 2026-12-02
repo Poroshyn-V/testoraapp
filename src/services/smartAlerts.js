@@ -4,7 +4,7 @@ import { metrics } from './metrics.js';
 import AlertPriority from './alertPriority.js';
 import { alertConfig } from '../config/alertConfig.js';
 import { ENV } from '../config/env.js';
-import { fetchWithRetry } from '../utils/retry.js';
+import { getSheetSnapshot, invalidateSheetSnapshot } from './sheetSnapshot.js';
 import { toUSD } from '../utils/currency.js';
 import { isMetaConfigured, getTodaySpendByCampaign } from './metaAds.js';
 
@@ -38,59 +38,17 @@ export class SmartAlerts {
   }
 
   /**
-   * Load rows from ALL sheets (payments + LowPrice + Primer)
-   * Uses Created UTC for universal date filtering
+   * Recent rows (last ~40 days) from ALL sheets (payments + LowPrice + Primer).
+   * Shared, cached snapshot — see sheetSnapshot.js for why we no longer
+   * re-read every sheet in full on each check.
    */
   async loadAllSheetRows() {
-    const allRows = [];
-    // Sheets that failed to load in this pass — lets alerts distinguish
+    const snap = await getSheetSnapshot();
+    // Sheets that failed to load — lets alerts distinguish
     // "genuinely $0 today" from "Sheets quota error returned no data"
-    this.lastLoadFailures = [];
-
-    // payments sheet
-    try {
-      const paymentsSheet = await googleSheets.getSheetByName('payments');
-      await fetchWithRetry(() => paymentsSheet.loadHeaderRow(), 3, 2000);
-      const rows = await fetchWithRetry(() => paymentsSheet.getRows(), 3, 2000);
-      for (const r of rows) allRows.push(r);
-      logInfo(`✅ Loaded ${rows.length} rows from payments sheet`);
-    } catch (error) {
-      this.lastLoadFailures.push('payments');
-      logWarn(`⚠️ Could not load payments sheet: ${error.message}`);
-    }
-
-    // LowPrice sheet
-    try {
-      const lowPriceSheet = await googleSheets.getSheetByName('LowPrice');
-      await fetchWithRetry(() => lowPriceSheet.loadHeaderRow(), 3, 2000);
-      const rows = await fetchWithRetry(() => lowPriceSheet.getRows(), 3, 2000);
-      for (const r of rows) allRows.push(r);
-      logInfo(`✅ Loaded ${rows.length} rows from LowPrice sheet`);
-    } catch (error) {
-      this.lastLoadFailures.push('LowPrice');
-      logWarn(`⚠️ Could not load LowPrice sheet: ${error.message}`);
-    }
-
-    // Primer sheet
-    try {
-      const PRIMER_SHEET_NAME = ENV.PRIMER_SHEET_NAME || 'Primer';
-      const primerSheet = await googleSheets.getSheetByName(PRIMER_SHEET_NAME);
-      await fetchWithRetry(() => primerSheet.loadHeaderRow(), 3, 2000);
-      const rows = await fetchWithRetry(() => primerSheet.getRows(), 3, 2000);
-      for (const r of rows) allRows.push(r);
-      logInfo(`✅ Loaded ${rows.length} rows from ${PRIMER_SHEET_NAME} sheet`);
-    } catch (error) {
-      const errorMessage = error?.message || '';
-      const isQuotaError = errorMessage.includes('429') || errorMessage.includes('Quota exceeded');
-      if (isQuotaError) {
-        this.lastLoadFailures.push('Primer');
-        logWarn('⚠️ Google Sheets quota exceeded for Primer sheet, skipping');
-      } else {
-        logInfo(`ℹ️ Primer sheet not available: ${errorMessage}`);
-      }
-    }
-
-    return allRows;
+    this.lastLoadFailures = snap.failures;
+    this.lastFirstSeenByAdName = snap.firstSeenByAdName;
+    return snap.rows;
   }
 
   /**
@@ -474,16 +432,8 @@ New countries detected: ${newCountries.join(', ')}
       // 🆕 First sale of a brand-new creative: earliest purchase for this
       // Ad Name across ALL history is within the last 2 hours
       const newCreativeAlerts = [];
-      const statNames = new Set(creativeStats.keys());
-      const earliestByName = new Map();
-      for (const row of allRows) {
-        const name = (row.get('Ad Name') || '').replace(/[\u200B\u200C\u200D\uFEFF]/g, '');
-        if (!statNames.has(name)) continue;
-        const d = this.getRowDateObj(row);
-        if (!d) continue;
-        const cur = earliestByName.get(name);
-        if (!cur || d < cur) earliestByName.set(name, d);
-      }
+      // (first-sale dates come from the snapshot, computed over full history)
+      const earliestByName = this.lastFirstSeenByAdName || new Map();
       const twoHoursAgo = new Date(now.getTime() - 2 * 60 * 60 * 1000);
       for (const stat of creativeStats.values()) {
         const first = earliestByName.get(stat.name);
@@ -1007,8 +957,11 @@ Yesterday full day: $${yesterdayFull.revenue.toFixed(2)} · ${yesterdayFull.coun
   // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
   // CHECK ALL REAL-TIME ALERTS
   // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-  async checkAllRealTimeAlerts() {
+  // fresh: true when the caller just wrote new rows — reload instead of
+  // reusing a snapshot that may predate them.
+  async checkAllRealTimeAlerts({ fresh = false } = {}) {
     try {
+      if (fresh) invalidateSheetSnapshot();
       const alerts = [];
 
       const campaignAlert = await this.checkRealTimeCampaignAlert();

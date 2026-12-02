@@ -1,51 +1,17 @@
 import { logInfo, logError, logWarn } from '../utils/logging.js';
 import googleSheets from './googleSheets.js';
 import { ENV } from '../config/env.js';
-import { fetchWithRetry } from '../utils/retry.js';
+import { getSheetSnapshot } from './sheetSnapshot.js';
 
 // Analytics service
 export class AnalyticsService {
 
   /**
-   * Load rows from ALL sheets (payments + LowPrice + Primer)
+   * Recent rows (last ~40 days) from ALL sheets — shared cached snapshot.
    */
   async loadAllSheetRows() {
-    const allRows = [];
-
-    try {
-      const paymentsSheet = await googleSheets.getSheetByName('payments');
-      await fetchWithRetry(() => paymentsSheet.loadHeaderRow(), 3, 2000);
-      const rows = await fetchWithRetry(() => paymentsSheet.getRows(), 3, 2000);
-      allRows.push(...rows);
-    } catch (error) {
-      logWarn(`⚠️ Could not load payments sheet: ${error.message}`);
-    }
-
-    try {
-      const lowPriceSheet = await googleSheets.getSheetByName('LowPrice');
-      await fetchWithRetry(() => lowPriceSheet.loadHeaderRow(), 3, 2000);
-      const rows = await fetchWithRetry(() => lowPriceSheet.getRows(), 3, 2000);
-      allRows.push(...rows);
-    } catch (error) {
-      logWarn(`⚠️ Could not load LowPrice sheet: ${error.message}`);
-    }
-
-    try {
-      const PRIMER_SHEET_NAME = ENV.PRIMER_SHEET_NAME || 'Primer';
-      const primerSheet = await googleSheets.getSheetByName(PRIMER_SHEET_NAME);
-      await fetchWithRetry(() => primerSheet.loadHeaderRow(), 3, 2000);
-      const rows = await fetchWithRetry(() => primerSheet.getRows(), 3, 2000);
-      allRows.push(...rows);
-    } catch (error) {
-      const msg = error?.message || '';
-      if (msg.includes('429') || msg.includes('Quota')) {
-        logWarn('⚠️ Quota exceeded for Primer sheet, skipping');
-      } else {
-        logInfo(`ℹ️ Primer sheet not available: ${msg}`);
-      }
-    }
-
-    return allRows;
+    const snap = await getSheetSnapshot();
+    return snap.rows;
   }
 
   /**
